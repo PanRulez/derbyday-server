@@ -18,7 +18,7 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
 // Healthcheck semplice
 app.get("/healthz", (_req: Request, res: Response) => {
   console.log("HIT /healthz");
-  res.status(200).send("OK");
+  res.set("X-Derby-Rules", "online_v1").status(200).send("OK");
 });
 
 // Messaggio di benvenuto sulla root
@@ -41,6 +41,8 @@ const gameServer = new Server({
 });
 
 // Definisci la stanza
+gameServer.define("derby_online_v1", DerbyRoom);
+// Versioni già distribuite prima del codice Android 184.
 gameServer.define("derby_room", DerbyRoom);
 
 // Avvio

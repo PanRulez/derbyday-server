@@ -14,24 +14,8 @@ const VC_SECOND = "GE";
 /* =========================
    RANKING
    ========================= */
-const RANK_STAT = "RankRating";
+const RANK_STAT = "OnlineWins";
 const RANK_MIN = 0;
-
-type RankLeagueRule = {
-  minRating: number;
-  deltas: number[];
-  forfeitPenalty: number;
-};
-
-// Deve restare allineato al catalogo RankManager del client. Il calcolo vero
-// vive qui sul server: il client riceve soltanto valore e delta risultanti.
-const RANK_LEAGUE_RULES: RankLeagueRule[] = [
-  { minRating: 0, deltas: [40, 25, 15, -5, -5, -5], forfeitPenalty: 5 },
-  { minRating: 150, deltas: [35, 22, 12, -10, -10, -10], forfeitPenalty: 10 },
-  { minRating: 400, deltas: [30, 18, 10, -15, -15, -15], forfeitPenalty: 15 },
-  { minRating: 800, deltas: [25, 15, 8, -20, -20, -20], forfeitPenalty: 20 },
-  { minRating: 1400, deltas: [20, 12, 5, -25, -25, -25], forfeitPenalty: 25 },
-];
 
 type RankedAuth = {
   playfabId: string;
@@ -56,10 +40,6 @@ const VALID_HOLE_SCORES = new Set([1, 2, 4]);
 const MIN_SCORE_AFTER_SHOT_MS = 100;
 const MAX_SCORE_AFTER_SHOT_MS = 45000;
 const MIN_ACCEPTED_SCORE_INTERVAL_MS = 500;
-
-// Spareggio pari-merito: se nessuno dei contendenti fa buca entro questo
-// tempo, gli slot restanti vengono assegnati nell'ordine congelato all'avvio.
-const SPAREGGIO_TIMEOUT_MS = 30000;
 
 /* =========================
    Track
@@ -292,33 +272,6 @@ function difficultyMeanDelayMs(d: RankCatalogDifficulty): number {
   return Math.max(mean, MIN_REALISTIC_DELAY_SEC) * 1000;
 }
 
-function getRankRule(rating: number): RankLeagueRule {
-  const fromCatalog = catalogLeagueFor(rating);
-  if (fromCatalog) {
-    return {
-      minRating: fromCatalog.min_rating | 0,
-      deltas: fromCatalog.rating_delta_by_placement || [],
-      forfeitPenalty: fromCatalog.forfeit_penalty | 0,
-    };
-  }
-
-  const safeRating = Math.max(RANK_MIN, rating | 0);
-  let selected = RANK_LEAGUE_RULES[0];
-
-  for (const rule of RANK_LEAGUE_RULES) {
-    if (rule.minRating > safeRating) break;
-    selected = rule;
-  }
-
-  return selected;
-}
-
-function getRankDeltaForPlacement(rating: number, placement: number): number {
-  const rule = getRankRule(rating);
-  const safePlacement = clamp(placement | 0, 1, rule.deltas.length);
-  return rule.deltas[safePlacement - 1] ?? 0;
-}
-
 async function authenticatePlayFabSessionTicket(sessionTicket: string): Promise<RankedAuth> {
   if (!PF_HOST || !PF_SECRET) {
     throw new Error("RANK_AUTH_SERVER_NOT_CONFIGURED");
@@ -455,16 +408,6 @@ export class DerbyRoom extends Room<DerbyState> {
   finishedOrder: FinishEntry[] = [];
   matchId: string | null = null;
 
-  // Regole podio: il primo arrivo a 21 chiude la gara; 2° e 3° vanno ai piu'
-  // vicini al traguardo in quel momento. I pari merito sul podio si risolvono
-  // con lo spareggio "prima buca vince" tra i soli contendenti.
-  spareggioActive = false;
-  spareggioPool: string[] = [];
-  spareggioOpenPositions: number[] = [];
-  spareggioTimer: NodeJS.Timeout | null = null;
-
-  // Finisher usciti prima di fine gara (es. il vincitore che non aspetta lo
-  // spareggio): snapshot per applicare comunque rank e CO a fine match.
   private departedFinishers = new Map<
     string,
     { pfid: string; earnedCO: number; placement: number }
@@ -827,9 +770,7 @@ export class DerbyRoom extends Room<DerbyState> {
 
         this._markLeaderboardDirty();
 
-        if (this.spareggioActive) {
-          this._onSpareggioScore(client.sessionId);
-        } else if (
+        if (
           this.finishedOrder.length === 0 &&
           p.punti >= this.puntiVittoria &&
           old < this.puntiVittoria
@@ -959,9 +900,6 @@ export class DerbyRoom extends Room<DerbyState> {
     this.lastAcceptedScoreAtBySid.clear();
     this.forfeitSids.clear();
     this.forfeitRequests.clear();
-    this.spareggioActive = false;
-    this.spareggioPool = [];
-    this.spareggioOpenPositions = [];
     this.departedFinishers.clear();
     this.finishCosmeticsBySid.clear();
 
@@ -985,6 +923,7 @@ export class DerbyRoom extends Room<DerbyState> {
      Join / Leave
      ========================= */
   async onAuth(_client: Client, options: any): Promise<RankedAuth> {
+    if (this.roomName !== "derby_room" && options?.rules !== "online_v1") throw new Error("UPDATE_REQUIRED");
     const auth = await authenticatePlayFabSessionTicket(
       String(options?.sessionTicket || options?.session_ticket || "")
     );
@@ -1110,7 +1049,7 @@ export class DerbyRoom extends Room<DerbyState> {
         }
       }
 
-      this._removeFromSpareggio(client.sessionId);
+
 
       this.lastActivity.delete(client.sessionId);
       this.lastPosTs.delete(client.sessionId);
@@ -1127,11 +1066,7 @@ export class DerbyRoom extends Room<DerbyState> {
 
       const humansLeft = this.clients.length;
       if (humansLeft <= 0 && !this.matchTerminato) {
-        if (this.spareggioActive) {
-          // Ultimo umano uscito con spareggio in corso: risolvi subito con
-          // l'ordine congelato e chiudi la gara (applica rank/CO ai partiti).
-          this._resolveSpareggioByTimeout();
-        } else if (this.matchLanciato && this.finishedOrder.length > 0) {
+        if (this.matchLanciato && this.finishedOrder.length > 0) {
           // Gara decisa ma non chiusa: chiudila comunque, cosi' il vincitore
           // uscito in anticipo riceve rank e monete.
           await this._fineGara(null).catch((e) =>
@@ -1181,19 +1116,8 @@ export class DerbyRoom extends Room<DerbyState> {
       if (!pfid) throw new Error("FORFEIT_PLAYFAB_ID_MISSING");
 
       const current = await this._pfGetRank(pfid);
-      const penalty = getRankRule(current).forfeitPenalty;
-      const matchId = this.matchId ?? `${this.roomId}-forfeit`;
-      const eventId = `${matchId}:forfeit:${pfid}`;
-
-      return this._pfApplyRankDelta(
-        pfid,
-        eventId,
-        -penalty,
-        0,
-        "forfeit",
-        matchId,
-        current
-      );
+      return {matchId: this.matchId ?? "", previous_value: current, value: current,
+        delta: 0, placement: 0, reason: "forfeit" as const};
     })();
 
     this.forfeitRequests.set(sid, request);
@@ -1244,11 +1168,7 @@ export class DerbyRoom extends Room<DerbyState> {
     const position = this.finishedOrder.length + 1;
     this._pushFinishEntry(sid, position, ps);
 
-    // Nuove regole: il primo arrivo chiude la gara. 2° e 3° vengono assegnati
-    // subito ai piu' vicini al traguardo (spareggio sui pari merito).
-    if (position === 1) {
-      this._assignPodiumAfterFirstArrival();
-    }
+    void this._fineGara(null).catch(e => console.error("[Gara] chiusura", e));
   }
 
   private _pushFinishEntry(sid: string, position: number, ps: PlayerState): void {
@@ -1298,161 +1218,6 @@ export class DerbyRoom extends Room<DerbyState> {
     this._grantChestForFinishEntry(entry).catch((e) =>
       console.error("[CHEST] immediate grant error:", e)
     );
-  }
-
-  // Registra un piazzamento per prossimita'/spareggio: con le nuove regole
-  // solo il primo taglia davvero il traguardo, 2° e 3° chiudono con i loro
-  // punti reali.
-  private _registerPlacementEntry(sid: string, position: number): void {
-    if (this.matchTerminato) return;
-    if (this.finishedOrder.some((entry) => entry.sid === sid)) return;
-
-    const ps = this.state.players.get(sid);
-    if (!ps) return;
-
-    this._pushFinishEntry(sid, position, ps);
-  }
-
-  private _assignPodiumAfterFirstArrival(): void {
-    if (this.matchTerminato || this.spareggioActive) return;
-
-    // Snapshot congelato al momento dell'arrivo del primo.
-    const candidates: Array<{
-      sid: string;
-      punti: number;
-      x: number;
-      numero: number;
-    }> = [];
-    this.state.players.forEach((ps, sid) => {
-      if (this.finishedOrder.some((entry) => entry.sid === sid)) return;
-      candidates.push({
-        sid,
-        punti: ps.punti,
-        x: ps.x,
-        numero: ps.numero_giocatore,
-      });
-    });
-    // Ordine per punti: e' la foto della corsa nel momento in cui il primo taglia. La x non
-    // entra piu' nel conto - la manda il client e a parita' di punti e' solo rumore
-    // dell'animazione, non merito di nessuno.
-    candidates.sort((a, b) => b.punti - a.punti || a.numero - b.numero);
-
-    // Pari merito: chi ha gli stessi punti divide il posto, e chi viene dopo salta i posti
-    // occupati. Primo a 21, due secondi a 19, il prossimo e' quarto a 15: fuori dal podio.
-    let position = 1;
-    let assigned = 1;
-    let previousPunti = Number.NaN;
-
-    for (const candidate of candidates) {
-      assigned += 1;
-      if (candidate.punti !== previousPunti) {
-        position = assigned;
-        previousPunti = candidate.punti;
-      }
-      if (position > 3) break;
-      this._registerPlacementEntry(candidate.sid, position);
-    }
-
-    this._fineGara(null).catch((e) => console.error("[_fineGara] error:", e));
-  }
-
-  private _startSpareggio(pool: string[], openPositions: number[]): void {
-    this.spareggioActive = true;
-    this.spareggioPool = [...pool];
-    this.spareggioOpenPositions = [...openPositions];
-
-    const contenders = this.spareggioPool.map((sid) => {
-      const ps = this.state.players.get(sid);
-      return {
-        sessionId: sid,
-        numero_giocatore: ps?.numero_giocatore ?? 0,
-        nickname: (ps?.nickname ?? "").toString().slice(0, 24),
-        punti: ps?.punti ?? 0,
-        is_bot: sid.startsWith("BOT_"),
-      };
-    });
-
-    this.broadcast("spareggio_start", {
-      positions: [...this.spareggioOpenPositions],
-      contenders,
-      timeout_ms: SPAREGGIO_TIMEOUT_MS,
-    });
-
-    this.spareggioTimer = setTimeout(() => {
-      this._resolveSpareggioByTimeout();
-    }, SPAREGGIO_TIMEOUT_MS);
-
-    this._trySettleSpareggio();
-  }
-
-  private _onSpareggioScore(sid: string): void {
-    if (!this.spareggioActive) return;
-    if (!this.spareggioPool.includes(sid)) return;
-    if (this.spareggioOpenPositions.length === 0) return;
-
-    const position = this.spareggioOpenPositions.shift()!;
-    this.spareggioPool = this.spareggioPool.filter((s) => s !== sid);
-    this._registerPlacementEntry(sid, position);
-    this._trySettleSpareggio();
-  }
-
-  private _trySettleSpareggio(): void {
-    if (!this.spareggioActive) return;
-
-    // L'ultimo rimasto non ha piu' rivali: prende lo slot senza attese.
-    while (
-      this.spareggioPool.length === 1 &&
-      this.spareggioOpenPositions.length > 0
-    ) {
-      const position = this.spareggioOpenPositions.shift()!;
-      const sid = this.spareggioPool.pop()!;
-      this._registerPlacementEntry(sid, position);
-    }
-
-    if (
-      this.spareggioOpenPositions.length === 0 ||
-      this.spareggioPool.length === 0
-    ) {
-      this._endSpareggio();
-    }
-  }
-
-  private _resolveSpareggioByTimeout(): void {
-    if (!this.spareggioActive) return;
-
-    // Nessuna buca entro il tempo: assegna gli slot rimasti nell'ordine
-    // congelato all'avvio dello spareggio.
-    while (
-      this.spareggioOpenPositions.length > 0 &&
-      this.spareggioPool.length > 0
-    ) {
-      const position = this.spareggioOpenPositions.shift()!;
-      const sid = this.spareggioPool.shift()!;
-      this._registerPlacementEntry(sid, position);
-    }
-
-    this._endSpareggio();
-  }
-
-  private _endSpareggio(): void {
-    if (this.spareggioTimer) {
-      clearTimeout(this.spareggioTimer);
-      this.spareggioTimer = null;
-    }
-
-    this.spareggioActive = false;
-    this.spareggioPool = [];
-    this.spareggioOpenPositions = [];
-
-    this._fineGara(null).catch((e) => console.error("[_fineGara] error:", e));
-  }
-
-  private _removeFromSpareggio(sid: string): void {
-    if (!this.spareggioActive) return;
-    if (!this.spareggioPool.includes(sid)) return;
-
-    this.spareggioPool = this.spareggioPool.filter((s) => s !== sid);
-    this._trySettleSpareggio();
   }
 
   private async _buildWinnerBadgePayload(
@@ -1522,11 +1287,7 @@ export class DerbyRoom extends Room<DerbyState> {
     // Il ramo dei bot non c'e' piu': un avversario ha addosso id veri come chiunque altro,
     // quindi si legge il suo PlayerState come si legge quello di un giocatore. Prima qui
     // uscivano nove zeri e il cartiglio se lo inventava il client.
-    let rank = 0;
-    const pfid = this.sid2pf.get(winnerSid);
-    if (pfid) {
-      rank = await this._pfGetRank(pfid);
-    }
+    const rank = this.ratingBySid.get(winnerSid) ?? 0;
 
     return {
       winner_human_id: ps.human_id ?? HUMAN_ID_OFFSET,
@@ -1551,16 +1312,15 @@ export class DerbyRoom extends Room<DerbyState> {
 
     const matchId = this.matchId ?? `${this.roomId}-${Date.now()}`;
     const primo = this.finishedOrder[0] ?? null;
-    const secondo = this.finishedOrder[1] ?? null;
-    const terzo = this.finishedOrder[2] ?? null;
-
     const winnerSid = primo?.sid ?? "";
     const winnerNumero = primo?.numero ?? 0;
     const winnerNick = winnerSid ? this._getNicknameBySid(winnerSid) : "";
-    const winnerBadge = winnerSid
-      ? await this._buildWinnerBadgePayload(winnerSid)
-      : await this._buildWinnerBadgePayload("");
-
+    // Congela anche i destinatari prima del primo await. Rigioca può scollegarli.
+    const payees = this.clients.map(cli => ({
+      cli, sid: cli.sessionId, pfid: this.sid2pf.get(cli.sessionId),
+      earned: this.matchEarnedCO.get(cli.sessionId) ?? 0
+    })).filter(x => x.pfid && !this.forfeitSids.has(x.sid));
+    const winnerBadge = await this._buildWinnerBadgePayload(winnerSid);
     const chestWinners = this._buildChestWinnersPayload();
     const finalBoard = this._buildLeaderboardPayload();
 
@@ -1574,8 +1334,7 @@ export class DerbyRoom extends Room<DerbyState> {
       tempo,
 
       primo,
-      secondo,
-      terzo,
+      rules: "online_v1",
       finished_order: this.finishedOrder,
       chest_winners: chestWinners,
       classifica: finalBoard,
@@ -1583,69 +1342,31 @@ export class DerbyRoom extends Room<DerbyState> {
       ...winnerBadge,
     });
 
-    try {
-      if (winnerSid) {
-        await this._pfApplyRankAfterMatch(matchId);
-      }
-    } catch (e) {
-      console.error("[RANK] apply error:", e);
-    }
-
-    try {
-      await Promise.all(
-        this.clients.map(async (cli) => {
-          const sid = cli.sessionId;
-          if (sid.startsWith("BOT_")) return;
-
-          const pfid = this.sid2pf.get(sid);
-          if (!pfid || !PF_HOST || !PF_SECRET) return;
-
-          const earned = this.matchEarnedCO.get(sid) ?? 0;
-          if (earned <= 0) return;
-
-          const newTotals = await this._pfAddCurrency(pfid, VC_PRIMARY, earned);
-          if (newTotals) {
-            cli.send("wallet_sync", {
-              totalCO: newTotals[VC_PRIMARY] ?? 0,
-              totalGE: newTotals[VC_SECOND] ?? 0,
-              reason: "holes",
-              delta: earned,
-              matchId,
-            });
-
-            cli.send("coins_awarded", {
-              matchId,
-              delta: earned,
-            });
-          }
-        })
-      );
-    } catch (e) {
-      console.error("[CO] payout error:", e);
-    }
-
-    // CO delle buche per i finisher usciti prima di fine gara: PlayFab viene
-    // comunque accreditato, il wallet si riallinea al prossimo login.
-    try {
-      const departedPayouts: Array<{ pfid: string; earnedCO: number }> = [];
-      this.departedFinishers.forEach((info) => {
-        if (info.earnedCO > 0) departedPayouts.push(info);
-      });
-
-      await Promise.all(
-        departedPayouts.map(async (info) => {
-          await this._pfAddCurrency(info.pfid, VC_PRIMARY, info.earnedCO);
-        })
-      );
-    } catch (e) {
-      console.error("[CO] departed payout error:", e);
-    }
-
-    try {
-      await this._pfGrantChestToWinner(matchId);
-    } catch (e) {
-      console.error("[CHEST] winner grant error:", e);
-    }
+    await Promise.all(payees.map(async ({cli, sid, pfid, earned}) => {
+      if (!pfid) return;
+      const won = sid === winnerSid;
+      const payout = async () => {
+        if (earned <= 0) {
+          if (this.clients.includes(cli)) cli.send("coins_awarded", {matchId, delta:0});
+          return;
+        }
+        const totals = await this._pfAddCurrency(pfid, VC_PRIMARY, earned);
+        if (!totals) throw new Error("CO_PAYOUT_FAILED");
+        if (!this.clients.includes(cli)) return;
+        cli.send("wallet_sync", {totalCO: totals[VC_PRIMARY] ?? 0, totalGE: totals[VC_SECOND] ?? 0,
+          reason: "holes", delta: earned, matchId});
+        cli.send("coins_awarded", {matchId, delta: earned});
+      };
+      const trophy = async () => {
+        const current = await this._pfGetRank(pfid);
+        const result: RankSyncPayload = won
+          ? await this._pfApplyRankDelta(pfid, matchId, 1, 1, "match", matchId, current)
+          : {matchId, previous_value: current, value: current, delta: 0, placement: 0, reason:"match"};
+        if (this.clients.includes(cli)) cli.send("rank_sync", result);
+      };
+      await Promise.all([payout().catch(e=>console.error("[CO]", matchId, e)),
+        trophy().catch(e=>console.error("[OnlineWins]", matchId, e))]);
+    }));
 
     setTimeout(() => this.disconnect(), 10000);
   }
@@ -1653,15 +1374,8 @@ export class DerbyRoom extends Room<DerbyState> {
   /* =========================
      Bots
      ========================= */
-  /** Il gradino di questa gara: quello della lega del giocatore piu' in alto. Zero se il
-   *  catalogo non e' arrivato, e allora valgono le costanti di ripiego. */
   private _leagueForRace(): RankCatalogLeague | null {
-    let topRating = 0;
-    this.ratingBySid.forEach((rating) => {
-      if (rating > topRating) topRating = rating;
-    });
-
-    return catalogLeagueFor(topRating);
+    return rankCatalogLeagues[0] ?? null;
   }
 
   private _difficultyForRace(): RankCatalogDifficulty | null {
@@ -1747,9 +1461,7 @@ export class DerbyRoom extends Room<DerbyState> {
 
         this._markLeaderboardDirty();
 
-        if (this.spareggioActive) {
-          this._onSpareggioScore(bot.sid);
-        } else if (
+        if (
           this.finishedOrder.length === 0 &&
           ps.punti >= this.puntiVittoria &&
           old < this.puntiVittoria
@@ -1776,11 +1488,6 @@ export class DerbyRoom extends Room<DerbyState> {
       this.leaderboardTimer = null;
     }
 
-    if (this.spareggioTimer) {
-      clearTimeout(this.spareggioTimer);
-      this.spareggioTimer = null;
-    }
-
     this.bots.forEach((b) => {
       if (b.timer) {
         clearInterval(b.timer);
@@ -1798,6 +1505,13 @@ export class DerbyRoom extends Room<DerbyState> {
     position: number
   ): Promise<any | null> {
     if (!PF_HOST || !PF_SECRET) return null;
+
+    const proof = await fetch(PF_HOST + '/Server/UpdateUserInternalData', {
+      method: "POST",
+      headers: {"Content-Type":"application/json", "X-SecretKey":PF_SECRET},
+      body: JSON.stringify({PlayFabId:pfid, Data:{online_win:matchId}})
+    });
+    if (!proof.ok || (await proof.json() as any).code !== 200) throw new Error("WIN_PROOF_FAILED");
 
     const res = await fetch(`${PF_HOST}/Server/ExecuteCloudScript`, {
       method: "POST",
@@ -1835,7 +1549,7 @@ export class DerbyRoom extends Room<DerbyState> {
     return json?.data?.FunctionResult ?? null;
   }
 
-  /** Il baule lo vince SOLO il primo. Secondo e terzo prendono rank e monete, non il baule. */
+  /** Il baule lo vince SOLO il primo. Tutti ricevono le monete dei propri passi. */
   private async _pfGrantChestToWinner(matchId: string): Promise<void> {
     const winner = this.finishedOrder[0];
     if (!winner) return;
@@ -1950,7 +1664,7 @@ export class DerbyRoom extends Room<DerbyState> {
   }
 
   private async _pfGetRank(pfid: string): Promise<number> {
-    if (!PF_HOST || !PF_SECRET) return 0;
+    if (!PF_HOST || !PF_SECRET) throw new Error("PF_CONFIG");
 
     try {
       const res = await fetch(`${PF_HOST}/Server/GetPlayerStatistics`, {
@@ -1975,7 +1689,7 @@ export class DerbyRoom extends Room<DerbyState> {
           errorMessage: json?.errorMessage,
           pfid,
         });
-        return 0;
+        throw new Error("WIN_READ_FAILED");
       }
 
       const stats = json?.data?.Statistics ?? [];
@@ -1986,7 +1700,7 @@ export class DerbyRoom extends Room<DerbyState> {
         : 0;
     } catch (e) {
       console.error("[PF][getRank] error:", e);
-      return 0;
+      throw e;
     }
   }
 
@@ -2050,14 +1764,14 @@ export class DerbyRoom extends Room<DerbyState> {
         },
         body: JSON.stringify({
           PlayFabId: pfid,
-          Keys: ["rank_last_match_id"],
+          Keys: ["online_wins_last_match_id"],
         }),
       });
 
       const json = await res.json().catch(() => null);
       if (json?.code !== 200) return false;
 
-      const last = json?.data?.Data?.rank_last_match_id?.Value ?? "";
+      const last = json?.data?.Data?.online_wins_last_match_id?.Value ?? "";
       return String(last) === String(matchId);
     } catch (e) {
       console.error("[PF][wasRankApplied] error:", e);
@@ -2083,9 +1797,9 @@ export class DerbyRoom extends Room<DerbyState> {
         body: JSON.stringify({
           PlayFabId: pfid,
           Data: {
-            rank_last_match_id: String(matchId),
-            rank_last_delta: String(delta),
-            rank_last_value: String(value),
+            online_wins_last_match_id: String(matchId),
+            online_wins_last_delta: String(delta),
+            online_wins_last_value: String(value),
           },
         }),
       }).catch(() => null);
@@ -2137,90 +1851,6 @@ export class DerbyRoom extends Room<DerbyState> {
       placement,
       reason,
     };
-  }
-
-  /**
-   * Piazzamento finale per il delta rank, con i pari merito. La posizione nella lista non basta:
-   * a parita' di punti il posto si divide, e chi viene dopo salta quelli occupati. Con primo a 21,
-   * due secondi a 19 e uno a 15, quest'ultimo e' quarto - non terzo.
-   */
-  private _buildPlacementsWithTies(): Map<string, number> {
-    const placements = new Map<string, number>();
-    let placement = 0;
-    let assigned = 0;
-    let previousKey = "";
-
-    this._buildLeaderboardPayload().forEach((entry) => {
-      const key = `${entry.finished_position | 0}:${entry.punti | 0}`;
-      assigned += 1;
-      if (key !== previousKey) {
-        placement = assigned;
-        previousKey = key;
-      }
-      placements.set(String(entry.sessionId || ""), placement);
-    });
-
-    return placements;
-  }
-
-  private async _pfApplyRankAfterMatch(matchId: string): Promise<void> {
-    if (!PF_HOST || !PF_SECRET) {
-      console.error("[RANK] PF env missing (PF_HOST/PF_SECRET).");
-      return;
-    }
-
-    const placementBySid = this._buildPlacementsWithTies();
-
-    const entries: Array<{ sid: string; pfid: string; placement: number }> = [];
-
-    for (const c of this.clients) {
-      const pfid = this.sid2pf.get(c.sessionId);
-      if (pfid && !this.forfeitSids.has(c.sessionId)) {
-        entries.push({
-          sid: c.sessionId,
-          pfid,
-          placement: placementBySid.get(c.sessionId) ?? this.maxClients,
-        });
-      }
-    }
-
-    // Finisher usciti prima di fine gara: delta applicato con la posizione
-    // registrata al momento del piazzamento.
-    this.departedFinishers.forEach((info, sid) => {
-      if (this.forfeitSids.has(sid)) return;
-      if (entries.some((entry) => entry.sid === sid)) return;
-      entries.push({ sid, pfid: info.pfid, placement: info.placement });
-    });
-
-    if (entries.length === 0) {
-      console.error("[RANK] No human entries with playfabId.");
-      return;
-    }
-
-    await Promise.all(
-      entries.map(async ({ sid, pfid, placement }) => {
-        try {
-          const current = await this._pfGetRank(pfid);
-          const rawDelta = getRankDeltaForPlacement(current, placement);
-          const result = await this._pfApplyRankDelta(
-            pfid,
-            matchId,
-            rawDelta,
-            placement,
-            "match",
-            matchId,
-            current
-          );
-
-          const cli = this.clients.find((x) => x.sessionId === sid);
-          if (cli) {
-            cli.send("rank_sync", result);
-          }
-        } catch (e) {
-          console.error("[RANK] update error:", { pfid, sid, e });
-        }
-      })
-    );
   }
 
   /* =========================
